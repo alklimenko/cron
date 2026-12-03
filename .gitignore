@@ -1,0 +1,16 @@
+# IDE
+.idea/
+.vscode/
+
+# macOS
+.DS_Store
+
+# Go: артефакты сборки и тестов
+*.test
+*.out
+coverage.*
+/bin/
+
+# Локальные файлы окружения
+.env
+.env.local
