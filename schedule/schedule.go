@@ -1,37 +1,34 @@
+// Package schedule parses cron expressions and computes run times.
 package schedule
 
 import (
 	"errors"
-	"regexp"
+	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
-
-	"github.com/samber/lo"
 )
 
+// Schedule is a parsed cron expression.
 type Schedule interface {
 	Next(time.Time) time.Time
 	IsFire(t time.Time) bool
 }
 
+// New parses a cron expression.
 func New(sched string) (Schedule, error) {
 	return parse(sched)
 }
 
-// Schedule расписание формата пять позиций, разделённых пробелом
-// каждая позиция может быть:
-// * - все допустимые значения
-// 3-11 - диапазон значений, войдут только те числа, которые входят в диапазон
-// 4/11 - интервальный список, начиная с первого числа, здесь 4, 15, 26 и т.д. До конца диапазона для позиции
-// 5,6,7 - перечисление возможных значений
+// schedule is a five-field cron expression. A nil field means "*".
 type schedule struct {
 	schedule    string
 	minutes     []int // 0-59
 	hours       []int // 0-23
 	daysOfMonth []int // 1-31
 	months      []int // 1-12
-	daysOfWeek  []int // 0-6 (7) 7 можно передать, но храниться будет 0
+	daysOfWeek  []int // 0-6
 }
 
 func newSchedule(sched string, minutes, hours, daysOfMonth, months, daysOfWeek []int) *schedule {
@@ -45,11 +42,14 @@ func newSchedule(sched string, minutes, hours, daysOfMonth, months, daysOfWeek [
 	}
 }
 
+// ScheduleTemplate is a named schedule such as @daily.
 type ScheduleTemplate string
 
+// Supported schedule templates.
 const (
 	Yearly   ScheduleTemplate = "@yearly"
 	Annual   ScheduleTemplate = "@annual"
+	Annually ScheduleTemplate = "@annually"
 	Monthly  ScheduleTemplate = "@monthly"
 	Weekly   ScheduleTemplate = "@weekly"
 	Daily    ScheduleTemplate = "@daily"
@@ -64,6 +64,7 @@ var (
 	templates       = map[ScheduleTemplate]*schedule{
 		Yearly:   newSchedule(string(Yearly), zero, zero, one, one, all),   // 0 0 1 1 *
 		Annual:   newSchedule(string(Annual), zero, zero, one, one, all),   // 0 0 1 1 *
+		Annually: newSchedule(string(Annually), zero, zero, one, one, all), // 0 0 1 1 *
 		Monthly:  newSchedule(string(Monthly), zero, zero, one, all, all),  // 0 0 1 * *
 		Weekly:   newSchedule(string(Weekly), zero, zero, all, all, zero),  // 0 0 * * 0
 		Daily:    newSchedule(string(Daily), zero, zero, all, all, all),    // 0 0 * * *
@@ -71,55 +72,56 @@ var (
 		Hourly:   newSchedule(string(Hourly), zero, all, all, all, all),    // 0 * * * *
 	}
 
-	re = regexp.MustCompile("^(?:\\* |\\d{1,2}(?:[\\-/]\\d{1,2})? |\\d{1,2}(?:,\\d{1,2})* ){4}(?:\\*|\\d{1,2}(?:[\\-/]\\d{1,2})?|\\d{1,2}(?:,\\d{1,2})*)$")
-
 	ErrInvalidScheduleFormat = errors.New("invalid schedule format")
 	ErrNumbersOutOfRange     = errors.New("numbers out of range")
+
+	monthNames = map[string]int{
+		"JAN": 1, "FEB": 2, "MAR": 3, "APR": 4, "MAY": 5, "JUN": 6,
+		"JUL": 7, "AUG": 8, "SEP": 9, "OCT": 10, "NOV": 11, "DEC": 12,
+	}
+	dayNames = map[string]int{
+		"SUN": 0, "MON": 1, "TUE": 2, "WED": 3, "THU": 4, "FRI": 5, "SAT": 6,
+	}
 )
 
 func parse(s string) (*schedule, error) {
+	s = strings.TrimSpace(s)
 	if s == "" {
 		return nil, ErrInvalidScheduleFormat
 	}
-	sched, ok := templates[ScheduleTemplate(s)]
-	if ok {
+
+	if sched, ok := templates[ScheduleTemplate(s)]; ok {
 		return sched, nil
 	}
 
-	if !check(s) {
-		return nil, ErrInvalidScheduleFormat
+	fields := strings.Fields(s)
+	if len(fields) != 5 {
+		return nil, fmt.Errorf("%w: expected 5 fields, got %d", ErrInvalidScheduleFormat, len(fields))
 	}
 
-	parts := strings.Split(s, " ")
-
-	minutes, err := parsePart(parts[0], 0, 59)
+	minutes, err := parseField(fields[0], 0, 59, nil)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("minutes: %w", err)
 	}
 
-	hours, err := parsePart(parts[1], 0, 23)
+	hours, err := parseField(fields[1], 0, 23, nil)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("hours: %w", err)
 	}
 
-	daysOfMonth, err := parsePart(parts[2], 1, 31)
+	daysOfMonth, err := parseField(fields[2], 1, 31, nil)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("days of month: %w", err)
 	}
 
-	months, err := parsePart(parts[3], 1, 12)
+	months, err := parseField(fields[3], 1, 12, monthNames)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("months: %w", err)
 	}
 
-	daysOfWeek, err := parsePart(parts[4], 0, 7)
+	daysOfWeek, err := parseField(fields[4], 0, 7, dayNames)
 	if err != nil {
-		return nil, err
-	}
-	if lo.Contains(daysOfWeek, 7) {
-		daysOfWeek = lo.Filter(append(daysOfWeek, 0), func(item int, _ int) bool {
-			return item < 7
-		})
+		return nil, fmt.Errorf("days of week: %w", err)
 	}
 
 	return &schedule{
@@ -128,132 +130,172 @@ func parse(s string) (*schedule, error) {
 		hours:       hours,
 		daysOfMonth: daysOfMonth,
 		months:      months,
-		daysOfWeek:  daysOfWeek,
+		daysOfWeek:  normalizeWeekdays(daysOfWeek),
 	}, nil
 }
 
-func mustParse(s string) *schedule {
-	sched, err := parse(s)
+// parseField parses one cron field. A wildcard is represented by nil.
+func parseField(s string, minN, maxN int, names map[string]int) ([]int, error) {
+	if s == "*" || s == "*/1" {
+		return nil, nil
+	}
+
+	set := make(map[int]struct{})
+	for _, item := range strings.Split(s, ",") {
+		if item == "" {
+			return nil, fmt.Errorf("%w: empty list item in %q", ErrInvalidScheduleFormat, s)
+		}
+		if item == "*" || item == "*/1" {
+			return nil, nil
+		}
+
+		values, err := parseItem(item, minN, maxN, names)
+		if err != nil {
+			return nil, err
+		}
+		for _, v := range values {
+			set[v] = struct{}{}
+		}
+	}
+
+	if len(set) == 0 {
+		return nil, fmt.Errorf("%w: %q", ErrInvalidScheduleFormat, s)
+	}
+
+	res := make([]int, 0, len(set))
+	for v := range set {
+		res = append(res, v)
+	}
+	sort.Ints(res)
+	return res, nil
+}
+
+// parseItem parses a single item: a value, a name, a range or a step.
+func parseItem(item string, minN, maxN int, names map[string]int) ([]int, error) {
+	step := 1
+	hasStep := false
+
+	if i := strings.IndexByte(item, '/'); i >= 0 {
+		if strings.IndexByte(item[i+1:], '/') >= 0 {
+			return nil, fmt.Errorf("%w: %q", ErrInvalidScheduleFormat, item)
+		}
+		stepStr := item[i+1:]
+		item = item[:i]
+
+		n, err := strconv.Atoi(stepStr)
+		if err != nil || n <= 0 {
+			return nil, fmt.Errorf("%w: invalid step %q", ErrInvalidScheduleFormat, stepStr)
+		}
+		step = n
+		hasStep = true
+	}
+
+	var lo, hi int
+	switch {
+	case item == "*":
+		lo, hi = minN, maxN
+	case strings.Contains(item, "-"):
+		parts := strings.Split(item, "-")
+		if len(parts) != 2 {
+			return nil, fmt.Errorf("%w: invalid range %q", ErrInvalidScheduleFormat, item)
+		}
+		var err error
+		lo, err = parseValue(parts[0], names)
+		if err != nil {
+			return nil, err
+		}
+		hi, err = parseValue(parts[1], names)
+		if err != nil {
+			return nil, err
+		}
+		if lo > hi {
+			return nil, fmt.Errorf("%w: invalid range %q", ErrNumbersOutOfRange, item)
+		}
+	default:
+		var err error
+		lo, err = parseValue(item, names)
+		if err != nil {
+			return nil, err
+		}
+		hi = lo
+		if hasStep {
+			hi = maxN
+		}
+	}
+
+	if lo < minN || lo > maxN || hi < minN || hi > maxN {
+		return nil, fmt.Errorf("%w: %q is outside %d-%d", ErrNumbersOutOfRange, item, minN, maxN)
+	}
+
+	res := make([]int, 0, (hi-lo)/step+1)
+	for v := lo; v <= hi; v += step {
+		res = append(res, v)
+	}
+	if len(res) == 0 {
+		return nil, fmt.Errorf("%w: %q", ErrNumbersOutOfRange, item)
+	}
+	return res, nil
+}
+
+func parseValue(s string, names map[string]int) (int, error) {
+	if names != nil {
+		if v, ok := names[strings.ToUpper(s)]; ok {
+			return v, nil
+		}
+	}
+
+	n, err := strconv.Atoi(s)
 	if err != nil {
-		panic(err)
+		return 0, fmt.Errorf("%w: %q", ErrInvalidScheduleFormat, s)
 	}
-	return sched
+	return n, nil
 }
 
-func check(s string) bool {
-	return re.Match([]byte(s))
+func normalizeWeekdays(days []int) []int {
+	if days == nil {
+		return nil
+	}
+
+	set := make(map[int]struct{}, len(days))
+	for _, d := range days {
+		if d == 7 {
+			d = 0
+		}
+		set[d] = struct{}{}
+	}
+
+	res := make([]int, 0, len(set))
+	for d := range set {
+		res = append(res, d)
+	}
+	sort.Ints(res)
+	return res
 }
 
-func parsePart(s string, minN, maxN int) ([]int, error) {
-	if s == "*" {
-		return all, nil
+func containsInt(values []int, v int) bool {
+	for _, x := range values {
+		if x == v {
+			return true
+		}
 	}
-
-	if strings.Contains(s, "-") {
-		parts := strings.Split(s, "-")
-
-		minNum, _ := strconv.Atoi(parts[0])
-		maxNum, _ := strconv.Atoi(parts[1])
-
-		if minNum > maxNum {
-			return nil, ErrNumbersOutOfRange
-		}
-
-		if minNum < minN && maxNum < minN || minNum > maxN && maxNum > maxN {
-			return nil, ErrNumbersOutOfRange
-		}
-
-		minNum = max(minNum, minN)
-		maxNum = min(maxNum, maxN)
-
-		count := maxNum - minNum + 1
-		res := make([]int, count)
-		for i := range count {
-			res[i] = minNum + i
-		}
-		return res, nil
-	}
-
-	if strings.Contains(s, "/") {
-		parts := strings.Split(s, "/")
-
-		minNum, _ := strconv.Atoi(parts[0])
-		period, _ := strconv.Atoi(parts[1])
-
-		if period <= 0 {
-			return nil, ErrNumbersOutOfRange
-		}
-
-		if minNum > maxN {
-			return nil, ErrNumbersOutOfRange
-		}
-
-		res := make([]int, 0)
-		for i := minNum; i <= maxN; i += period {
-			if i >= minN {
-				res = append(res, i)
-			}
-		}
-		return res, nil
-	}
-
-	if strings.Contains(s, ",") {
-		res := make([]int, 0)
-		parts := strings.Split(s, ",")
-		for _, part := range parts {
-			num, _ := strconv.Atoi(part)
-			if num >= minN && num <= maxN {
-				res = append(res, num)
-			}
-		}
-		if len(res) == 0 {
-			return nil, ErrNumbersOutOfRange
-		}
-		return res, nil
-	}
-
-	num, _ := strconv.Atoi(s)
-	if num < minN || num > maxN {
-		return nil, ErrNumbersOutOfRange
-	}
-	return []int{num}, nil
+	return false
 }
 
-// IsFire проверяем, подходит ли время под расписание
+// IsFire reports whether the given time matches the schedule.
 func (s *schedule) IsFire(t time.Time) bool {
 	if s == nil {
 		return false
 	}
 
-	if s.minutes != nil {
-		if !lo.Contains(s.minutes, t.Minute()) {
-			return false
-		}
+	if s.minutes != nil && !containsInt(s.minutes, t.Minute()) {
+		return false
 	}
 
-	if s.hours != nil {
-		if !lo.Contains(s.hours, t.Hour()) {
-			return false
-		}
+	if s.hours != nil && !containsInt(s.hours, t.Hour()) {
+		return false
 	}
 
-	if s.daysOfMonth != nil {
-		if !lo.Contains(s.daysOfMonth, t.Day()) {
-			return false
-		}
-	}
-
-	if s.months != nil {
-		if !lo.Contains(s.months, int(t.Month())) {
-			return false
-		}
-	}
-
-	if s.daysOfWeek == nil {
-		return true
-	}
-
-	return lo.Contains(s.daysOfWeek, int(t.Weekday()))
+	return s.matchDate(t)
 }
 
 func startOfMinute(t time.Time) time.Time {
@@ -268,32 +310,31 @@ func startOfDay(t time.Time) time.Time {
 	return time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, t.Location())
 }
 
-// matchDate проверяет только дату (месяц, день месяца, день недели)
+// matchDate checks the month and matches day-of-month/day-of-week using the
+// standard cron rule: when both fields are restricted, either one may match.
 func (s *schedule) matchDate(t time.Time) bool {
-	if s.daysOfMonth != nil && !lo.Contains(s.daysOfMonth, t.Day()) {
+	if s.months != nil && !containsInt(s.months, int(t.Month())) {
 		return false
 	}
 
-	if s.months != nil && !lo.Contains(s.months, int(t.Month())) {
-		return false
-	}
+	domMatch := s.daysOfMonth == nil || containsInt(s.daysOfMonth, t.Day())
+	dowMatch := s.daysOfWeek == nil || containsInt(s.daysOfWeek, int(t.Weekday()))
 
-	if s.daysOfWeek != nil && !lo.Contains(s.daysOfWeek, int(t.Weekday())) {
-		return false
+	if s.daysOfMonth != nil && s.daysOfWeek != nil {
+		return domMatch || dowMatch
 	}
-
-	return true
+	return domMatch && dowMatch
 }
 
-// Next находим время следующего запуска по расписанию
+// Next returns the next fire time strictly after from.
 func (s *schedule) Next(from time.Time) time.Time {
 	if s == nil {
 		return time.Time{}
 	}
 
 	from = startOfMinute(from).Add(time.Minute)
-	// Григорианский календарь повторяется каждые 400 лет, поэтому любое
-	// выполнимое расписание обязано совпасть внутри этого окна.
+	// The Gregorian calendar repeats every 400 years, so any feasible
+	// schedule must match inside this window.
 	limit := from.AddDate(400, 0, 0)
 
 	for from.Before(limit) {
@@ -302,12 +343,12 @@ func (s *schedule) Next(from time.Time) time.Time {
 			continue
 		}
 
-		if s.hours != nil && !lo.Contains(s.hours, from.Hour()) {
+		if s.hours != nil && !containsInt(s.hours, from.Hour()) {
 			from = startOfHour(from).Add(time.Hour)
 			continue
 		}
 
-		if s.minutes != nil && !lo.Contains(s.minutes, from.Minute()) {
+		if s.minutes != nil && !containsInt(s.minutes, from.Minute()) {
 			from = from.Add(time.Minute)
 			continue
 		}
