@@ -213,6 +213,41 @@ func TestRunMissedDisabled(t *testing.T) {
 	}
 }
 
+func TestAllMissedJobsRun(t *testing.T) {
+	c, clk := newTestCron(t, time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC), job.Config{})
+	t.Cleanup(c.Stop)
+
+	var everyMinute, everyFiveMinutes, nightly atomic.Int32
+	add := func(sched string, runs *atomic.Int32) {
+		t.Helper()
+		if err := c.Add(sched, sched, func() { runs.Add(1) }); err != nil {
+			t.Fatalf("Add: %v", err)
+		}
+	}
+	add("* * * * *", &everyMinute)
+	add("*/5 * * * *", &everyFiveMinutes)
+	add("0 3 * * *", &nightly)
+
+	c.Start()
+	clk.waitTimerAt(t, time.Date(2026, 1, 1, 12, 1, 0, 0, time.UTC))
+	clk.Advance(7 * time.Minute)
+
+	deadline := time.Now().Add(2 * time.Second)
+	for (everyMinute.Load() != 1 || everyFiveMinutes.Load() != 1) && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+
+	if got := everyMinute.Load(); got != 1 {
+		t.Fatalf("every-minute job runs = %d, want 1", got)
+	}
+	if got := everyFiveMinutes.Load(); got != 1 {
+		t.Fatalf("every-five-minutes job runs = %d, want 1", got)
+	}
+	if got := nightly.Load(); got != 0 {
+		t.Fatalf("nightly job runs = %d, want 0", got)
+	}
+}
+
 func TestStopPreventsFiring(t *testing.T) {
 	c, clk := newTestCron(t, time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC), job.Config{})
 	fired := make(chan struct{}, 1)

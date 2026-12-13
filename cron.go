@@ -228,11 +228,17 @@ func (c *cron) fireDue(ctx context.Context, due time.Time) bool {
 		return false
 	}
 
-	if !c.config.RunMissed {
-		return true
+	if c.config.RunMissed {
+		return c.fireAllMissed(ctx, due)
 	}
 
-	cur := due
+	return c.fireMissedJobs(ctx, due)
+}
+
+// fireAllMissed replays every run that was skipped while the process was
+// suspended. A job scheduled every minute can therefore produce many runs.
+func (c *cron) fireAllMissed(ctx context.Context, since time.Time) bool {
+	cur := since
 	for {
 		next := c.getNearestFireTime(cur)
 		if next.IsZero() || next.After(c.clock.Now()) {
@@ -244,6 +250,32 @@ func (c *cron) fireDue(ctx context.Context, due time.Time) bool {
 		}
 		cur = next
 	}
+}
+
+// fireMissedJobs starts every job that missed at least one run, but only once
+// per job. Jobs that fired at since have already been handled by fire.
+func (c *cron) fireMissedJobs(ctx context.Context, since time.Time) bool {
+	now := c.clock.Now()
+
+	for _, j := range c.snapshotJobs() {
+		if ctx.Err() != nil {
+			return false
+		}
+		if j.IsFire(since) {
+			continue
+		}
+
+		next := j.Next(since)
+		if next.IsZero() || next.After(now) {
+			continue
+		}
+
+		if err := j.RunContext(ctx); err != nil {
+			c.log.Errorf("Ошибка запуска задания %s: %v", j.Name(), err)
+		}
+	}
+
+	return true
 }
 
 func (c *cron) wait(ctx context.Context, until time.Time) bool {
