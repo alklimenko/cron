@@ -19,9 +19,9 @@ type Config struct {
 	// RunIfAlreadyRunning allows a new run to start while a previous one is
 	// still running.
 	RunIfAlreadyRunning bool
-	// RunMissed replays every run that was missed while the process was
-	// suspended. Without it, each job that missed at least one run is still
-	// started once after waking up.
+
+	// Deprecated: missed runs are always replayed by the scheduler, so this
+	// field has no effect. It is kept for backward compatibility.
 	RunMissed bool
 }
 

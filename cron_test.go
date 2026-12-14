@@ -83,29 +83,13 @@ func (c *fakeClock) Advance(d time.Duration) {
 	}
 }
 
-func (c *fakeClock) waitTimerAt(t *testing.T, want time.Time) {
+// waitTimer waits until the scheduler creates a timer for the next minute.
+func (c *fakeClock) waitTimer(t *testing.T) {
 	t.Helper()
-
-	deadline := time.After(2 * time.Second)
-	for {
-		c.mu.Lock()
-		found := false
-		for _, tm := range c.timers {
-			if !tm.stopped && tm.at.Equal(want) {
-				found = true
-				break
-			}
-		}
-		c.mu.Unlock()
-		if found {
-			return
-		}
-
-		select {
-		case <-c.created:
-		case <-deadline:
-			t.Fatalf("scheduler did not create a timer at %v", want)
-		}
+	select {
+	case <-c.created:
+	case <-time.After(2 * time.Second):
+		t.Fatal("scheduler did not create a timer")
 	}
 }
 
@@ -130,91 +114,145 @@ func waitFired(t *testing.T, ch <-chan struct{}) {
 	}
 }
 
+func waitFor(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timeout waiting for %s", what)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
 func newTestCron(t *testing.T, now time.Time, cfg job.Config) (*cron, *fakeClock) {
 	t.Helper()
 	clk := newFakeClock(now)
 	return newCron(context.Background(), cfg, log.Nop{}, clk), clk
 }
 
-func TestAddAfterStart(t *testing.T) {
-	c, clk := newTestCron(t, time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC), job.Config{})
+func TestFiresAtNextMinute(t *testing.T) {
+	// Start mid-minute: the job scheduled for 12:01 must run at 12:01.
+	c, clk := newTestCron(t, time.Date(2026, 1, 1, 12, 0, 30, 0, time.UTC), job.Config{})
 	t.Cleanup(c.Stop)
 
-	if err := c.Add("@yearly", "yearly", func() {}); err != nil {
+	var runs atomic.Int32
+	if err := c.Add("1 * * * *", "job", func() { runs.Add(1) }); err != nil {
 		t.Fatalf("Add: %v", err)
 	}
 
 	c.Start()
-	clk.waitTimerAt(t, time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC))
+	clk.waitTimer(t)
+	clk.Advance(30*time.Second + minuteTolerance)
 
-	fired := make(chan struct{}, 1)
-	if err := c.Add("* * * * *", "every-minute", func() {
-		select {
-		case fired <- struct{}{}:
-		default:
-		}
-	}); err != nil {
+	waitFor(t, "the 12:01 run", func() bool { return runs.Load() == 1 })
+}
+
+func TestFiresCurrentMinuteAfterLateStart(t *testing.T) {
+	// Start at 12:00:30: the run scheduled for 12:00 is already due, so it is
+	// replayed on the next tick instead of being lost.
+	c, clk := newTestCron(t, time.Date(2026, 1, 1, 12, 0, 30, 0, time.UTC), job.Config{})
+	t.Cleanup(c.Stop)
+
+	var runs atomic.Int32
+	if err := c.Add("0 * * * *", "job", func() { runs.Add(1) }); err != nil {
 		t.Fatalf("Add: %v", err)
 	}
 
-	clk.waitTimerAt(t, time.Date(2026, 1, 1, 12, 1, 0, 0, time.UTC))
-	clk.Advance(time.Minute)
-	waitFired(t, fired)
+	c.Start()
+	clk.waitTimer(t)
+	clk.Advance(30*time.Second + minuteTolerance)
+
+	waitFor(t, "the 12:00 catch-up run", func() bool { return runs.Load() == 1 })
 }
 
-func TestRunMissed(t *testing.T) {
-	c, clk := newTestCron(t, time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC), job.Config{
-		RunMissed:           true,
+func TestNoFireBeforeMinuteBoundary(t *testing.T) {
+	c, clk := newTestCron(t, time.Date(2026, 1, 1, 12, 0, 30, 0, time.UTC), job.Config{})
+	t.Cleanup(c.Stop)
+
+	var runs atomic.Int32
+	if err := c.Add("1 * * * *", "job", func() { runs.Add(1) }); err != nil {
+		t.Fatalf("Add: %v", err)
+	}
+
+	c.Start()
+	clk.waitTimer(t)
+
+	clk.Advance(29 * time.Second) // 12:00:59
+	time.Sleep(20 * time.Millisecond)
+	if got := runs.Load(); got != 0 {
+		t.Fatalf("runs = %d before the minute boundary, want 0", got)
+	}
+
+	clk.Advance(time.Second + minuteTolerance) // 12:01:00.1
+	waitFor(t, "the 12:01 run", func() bool { return runs.Load() == 1 })
+}
+
+func TestCatchUpAfterSleep(t *testing.T) {
+	// 12:00:30 -> 12:05:30 replays 12:00, 12:01, 12:02, 12:03, 12:04 and 12:05.
+	c, clk := newTestCron(t, time.Date(2026, 1, 1, 12, 0, 30, 0, time.UTC), job.Config{
 		RunIfAlreadyRunning: true,
 	})
 	t.Cleanup(c.Stop)
 
-	fired := make(chan struct{}, 10)
-	if err := c.Add("* * * * *", "job", func() {
-		fired <- struct{}{}
-	}); err != nil {
+	var runs atomic.Int32
+	if err := c.Add("* * * * *", "job", func() { runs.Add(1) }); err != nil {
 		t.Fatalf("Add: %v", err)
 	}
 
 	c.Start()
-	clk.waitTimerAt(t, time.Date(2026, 1, 1, 12, 1, 0, 0, time.UTC))
-	clk.Advance(3 * time.Minute)
+	clk.waitTimer(t)
+	clk.Advance(5*time.Minute + minuteTolerance)
 
-	for i := 0; i < 3; i++ {
-		waitFired(t, fired)
+	waitFor(t, "all six missed runs", func() bool { return runs.Load() == 6 })
+
+	time.Sleep(50 * time.Millisecond)
+	if got := runs.Load(); got != 6 {
+		t.Fatalf("runs = %d, want exactly 6", got)
 	}
+
+	// After catching up, the loop returns to one run per minute.
+	clk.waitTimer(t)
+	clk.Advance(30*time.Second + minuteTolerance)
+	waitFor(t, "the 12:06 run", func() bool { return runs.Load() == 7 })
 }
 
-func TestRunMissedDisabled(t *testing.T) {
-	c, clk := newTestCron(t, time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC), job.Config{})
+func TestCatchUpDoesNotOverlapByDefault(t *testing.T) {
+	// The catch-up loop offers every missed minute to the job, but the job
+	// itself refuses a second run while the first one is still going.
+	c, clk := newTestCron(t, time.Date(2026, 1, 1, 12, 0, 30, 0, time.UTC), job.Config{})
 	t.Cleanup(c.Stop)
 
+	started := make(chan struct{}, 1)
+	release := make(chan struct{})
 	var runs atomic.Int32
 	if err := c.Add("* * * * *", "job", func() {
 		runs.Add(1)
+		started <- struct{}{}
+		<-release
 	}); err != nil {
 		t.Fatalf("Add: %v", err)
 	}
 
 	c.Start()
-	clk.waitTimerAt(t, time.Date(2026, 1, 1, 12, 1, 0, 0, time.UTC))
-	clk.Advance(3 * time.Minute)
+	clk.waitTimer(t)
+	clk.Advance(5*time.Minute + minuteTolerance)
+	waitFired(t, started)
 
-	deadline := time.Now().Add(2 * time.Second)
-	for runs.Load() == 0 && time.Now().Before(deadline) {
-		time.Sleep(time.Millisecond)
-	}
+	time.Sleep(20 * time.Millisecond)
 	if got := runs.Load(); got != 1 {
-		t.Fatalf("runs = %d, want exactly 1 (missed runs are disabled)", got)
+		t.Fatalf("runs = %d, want 1", got)
 	}
-	time.Sleep(50 * time.Millisecond)
-	if got := runs.Load(); got != 1 {
-		t.Fatalf("runs = %d after catch-up window, want 1", got)
-	}
+
+	close(release)
+	c.Stop()
+	c.Wait()
 }
 
-func TestAllMissedJobsRun(t *testing.T) {
-	c, clk := newTestCron(t, time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC), job.Config{})
+func TestAllScheduledJobsCatchUp(t *testing.T) {
+	c, clk := newTestCron(t, time.Date(2026, 1, 1, 12, 0, 30, 0, time.UTC), job.Config{
+		RunIfAlreadyRunning: true,
+	})
 	t.Cleanup(c.Stop)
 
 	var everyMinute, everyFiveMinutes, nightly atomic.Int32
@@ -229,23 +267,62 @@ func TestAllMissedJobsRun(t *testing.T) {
 	add("0 3 * * *", &nightly)
 
 	c.Start()
-	clk.waitTimerAt(t, time.Date(2026, 1, 1, 12, 1, 0, 0, time.UTC))
-	clk.Advance(7 * time.Minute)
+	clk.waitTimer(t)
+	clk.Advance(7*time.Minute + minuteTolerance)
 
-	deadline := time.Now().Add(2 * time.Second)
-	for (everyMinute.Load() != 1 || everyFiveMinutes.Load() != 1) && time.Now().Before(deadline) {
-		time.Sleep(time.Millisecond)
-	}
+	// 12:00..12:07 for the minutely job; */5 matches 12:00 and 12:05.
+	waitFor(t, "the catch-up runs", func() bool {
+		return everyMinute.Load() == 8 && everyFiveMinutes.Load() == 2
+	})
 
-	if got := everyMinute.Load(); got != 1 {
-		t.Fatalf("every-minute job runs = %d, want 1", got)
-	}
-	if got := everyFiveMinutes.Load(); got != 1 {
-		t.Fatalf("every-five-minutes job runs = %d, want 1", got)
-	}
 	if got := nightly.Load(); got != 0 {
 		t.Fatalf("nightly job runs = %d, want 0", got)
 	}
+}
+
+func TestFiresOnlyOnMatchingMinutes(t *testing.T) {
+	c, clk := newTestCron(t, time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC), job.Config{})
+	t.Cleanup(c.Stop)
+
+	var runs atomic.Int32
+	if err := c.Add("5 * * * *", "job", func() { runs.Add(1) }); err != nil {
+		t.Fatalf("Add: %v", err)
+	}
+
+	c.Start()
+	clk.waitTimer(t)
+	clk.Advance(10*time.Minute + minuteTolerance) // 12:00..12:10, only 12:05 matches
+
+	waitFor(t, "the 12:05 run", func() bool { return runs.Load() == 1 })
+	time.Sleep(50 * time.Millisecond)
+	if got := runs.Load(); got != 1 {
+		t.Fatalf("runs = %d, want 1", got)
+	}
+}
+
+func TestAddAfterStart(t *testing.T) {
+	c, clk := newTestCron(t, time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC), job.Config{})
+	t.Cleanup(c.Stop)
+
+	if err := c.Add("@yearly", "yearly", func() {}); err != nil {
+		t.Fatalf("Add: %v", err)
+	}
+
+	c.Start()
+	clk.waitTimer(t)
+
+	fired := make(chan struct{}, 1)
+	if err := c.Add("* * * * *", "every-minute", func() {
+		select {
+		case fired <- struct{}{}:
+		default:
+		}
+	}); err != nil {
+		t.Fatalf("Add: %v", err)
+	}
+
+	clk.Advance(time.Minute + minuteTolerance)
+	waitFired(t, fired)
 }
 
 func TestStopPreventsFiring(t *testing.T) {
@@ -261,7 +338,7 @@ func TestStopPreventsFiring(t *testing.T) {
 	}
 
 	c.Start()
-	clk.waitTimerAt(t, time.Date(2026, 1, 1, 12, 1, 0, 0, time.UTC))
+	clk.waitTimer(t)
 	c.Stop()
 
 	clk.Advance(3 * time.Minute)
@@ -287,12 +364,12 @@ func TestRestart(t *testing.T) {
 	}
 
 	c.Start()
-	clk.waitTimerAt(t, time.Date(2026, 1, 1, 12, 1, 0, 0, time.UTC))
+	clk.waitTimer(t)
 	c.Stop()
 
 	c.Start()
-	clk.waitTimerAt(t, time.Date(2026, 1, 1, 12, 1, 0, 0, time.UTC))
-	clk.Advance(time.Minute)
+	clk.waitTimer(t)
+	clk.Advance(time.Minute + minuteTolerance)
 	waitFired(t, fired)
 }
 
@@ -314,8 +391,8 @@ func TestAddContextCancellation(t *testing.T) {
 	}
 
 	c.Start()
-	clk.waitTimerAt(t, time.Date(2026, 1, 1, 12, 1, 0, 0, time.UTC))
-	clk.Advance(time.Minute)
+	clk.waitTimer(t)
+	clk.Advance(time.Minute + minuteTolerance)
 	waitFired(t, started)
 
 	c.Stop()
@@ -345,7 +422,7 @@ func TestParentContextCancellation(t *testing.T) {
 	}
 
 	c.Start()
-	clk.waitTimerAt(t, time.Date(2026, 1, 1, 12, 1, 0, 0, time.UTC))
+	clk.waitTimer(t)
 
 	cancel()
 	c.Stop() // must return once the scheduler observes the parent cancellation
@@ -364,11 +441,11 @@ func TestStopBeforeStart(t *testing.T) {
 }
 
 func TestStartIdempotent(t *testing.T) {
-	c, clk := newTestCron(t, time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC), job.Config{})
+	c, clk := newTestCron(t, time.Date(2026, 1, 1, 12, 0, 30, 0, time.UTC), job.Config{})
 	t.Cleanup(c.Stop)
 
 	var runs atomic.Int32
-	if err := c.Add("* * * * *", "job", func() {
+	if err := c.Add("1 * * * *", "job", func() {
 		runs.Add(1)
 	}); err != nil {
 		t.Fatalf("Add: %v", err)
@@ -376,13 +453,11 @@ func TestStartIdempotent(t *testing.T) {
 
 	c.Start()
 	c.Start()
-	clk.waitTimerAt(t, time.Date(2026, 1, 1, 12, 1, 0, 0, time.UTC))
-	clk.Advance(time.Minute)
+	clk.waitTimer(t)
+	clk.Advance(30*time.Second + minuteTolerance)
 
-	deadline := time.Now().Add(2 * time.Second)
-	for runs.Load() == 0 && time.Now().Before(deadline) {
-		time.Sleep(time.Millisecond)
-	}
+	waitFor(t, "the single run", func() bool { return runs.Load() == 1 })
+	time.Sleep(50 * time.Millisecond)
 	if got := runs.Load(); got != 1 {
 		t.Fatalf("runs = %d, want 1", got)
 	}
@@ -429,12 +504,12 @@ func TestList(t *testing.T) {
 }
 
 func TestWaitBlocksForRunningJob(t *testing.T) {
-	c, clk := newTestCron(t, time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC), job.Config{RunIfAlreadyRunning: true})
+	c, clk := newTestCron(t, time.Date(2026, 1, 1, 12, 0, 30, 0, time.UTC), job.Config{RunIfAlreadyRunning: true})
 	t.Cleanup(c.Stop)
 
 	release := make(chan struct{})
 	var runs atomic.Int32
-	if err := c.Add("* * * * *", "job", func() {
+	if err := c.Add("1 * * * *", "job", func() {
 		runs.Add(1)
 		<-release
 	}); err != nil {
@@ -442,16 +517,10 @@ func TestWaitBlocksForRunningJob(t *testing.T) {
 	}
 
 	c.Start()
-	clk.waitTimerAt(t, time.Date(2026, 1, 1, 12, 1, 0, 0, time.UTC))
-	clk.Advance(time.Minute)
+	clk.waitTimer(t)
+	clk.Advance(30*time.Second + minuteTolerance)
 
-	deadline := time.Now().Add(2 * time.Second)
-	for runs.Load() == 0 && time.Now().Before(deadline) {
-		time.Sleep(time.Millisecond)
-	}
-	if runs.Load() == 0 {
-		t.Fatal("job did not start")
-	}
+	waitFor(t, "the job to start", func() bool { return runs.Load() == 1 })
 
 	c.Stop()
 	close(release)

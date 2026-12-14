@@ -26,6 +26,10 @@ type Cron interface {
 	List() []job.Info
 }
 
+// minuteTolerance is how late the scheduler may wake up for a whole minute.
+// A job is never started before its minute has actually begun.
+const minuteTolerance = 100 * time.Millisecond
+
 type timer interface {
 	C() <-chan time.Time
 	Stop() bool
@@ -74,7 +78,6 @@ func newCron(parent context.Context, config job.Config, logger log.Logger, clk c
 		config: config,
 		log:    logger,
 		clock:  clk,
-		wake:   make(chan struct{}, 1),
 	}
 }
 
@@ -83,7 +86,6 @@ type cron struct {
 	config job.Config
 	log    log.Logger
 	clock  clock
-	wake   chan struct{}
 
 	jobs []job.Job
 	mu   sync.RWMutex
@@ -119,21 +121,7 @@ func (c *cron) add(sched, name string, p func(context.Context)) error {
 	c.mu.Unlock()
 
 	c.log.Debugf("📅 Добавлено задание \"%s\" с расписанием «%s»", name, sched)
-
-	c.stateMu.Lock()
-	running := c.running
-	c.stateMu.Unlock()
-	if running {
-		c.notify()
-	}
 	return nil
-}
-
-func (c *cron) notify() {
-	select {
-	case c.wake <- struct{}{}:
-	default:
-	}
 }
 
 func (c *cron) List() []job.Info {
@@ -183,124 +171,59 @@ func (c *cron) start(ctx context.Context, done chan struct{}) {
 		c.stateMu.Unlock()
 	}()
 
+	// last is the first minute that has not been processed yet. The minute in
+	// which Start was called is included, so a job scheduled for that minute
+	// is not lost when Start happens slightly after its boundary.
+	last := truncateToMinute(c.clock.Now())
+
 	for {
-		if ctx.Err() != nil {
+		// Wait for the next whole minute rather than for the next scheduled
+		// run. Timers stop while the computer sleeps, but this loop does not
+		// rely on a timer covering the whole gap: after waking up it simply
+		// sees that several minutes have passed.
+		next := truncateToMinute(c.clock.Now()).Add(time.Minute)
+		if !c.waitUntil(ctx, next) {
 			return
 		}
 
-		now := c.clock.Now()
-		nearest := c.getNearestFireTime(now)
-		if nearest.IsZero() {
-			// There is no future run at all. Add wakes the scheduler up.
-			if !c.wait(ctx, time.Time{}) {
+		// Fire every minute boundary that is already in the past, including
+		// the one we just waited for. After a sleep this walks through all
+		// missed minutes instead of relying on one long timer.
+		limit := c.clock.Now()
+		for !last.After(limit) {
+			c.fire(ctx, last)
+			if ctx.Err() != nil {
 				return
 			}
-			continue
-		}
-
-		if !nearest.After(now) {
-			if !c.fireDue(ctx, nearest) {
-				return
-			}
-			continue
-		}
-
-		if !c.wait(ctx, nearest) {
-			return
-		}
-		if ctx.Err() != nil {
-			return
-		}
-
-		// The timer fired: the precomputed run is due. A wake from Add,
-		// on the other hand, requires recomputing the nearest run.
-		if !c.clock.Now().Before(nearest) {
-			if !c.fireDue(ctx, nearest) {
-				return
-			}
+			last = last.Add(time.Minute)
 		}
 	}
 }
 
-func (c *cron) fireDue(ctx context.Context, due time.Time) bool {
-	c.fire(ctx, due)
-	if ctx.Err() != nil {
-		return false
-	}
-
-	if c.config.RunMissed {
-		return c.fireAllMissed(ctx, due)
-	}
-
-	return c.fireMissedJobs(ctx, due)
-}
-
-// fireAllMissed replays every run that was skipped while the process was
-// suspended. A job scheduled every minute can therefore produce many runs.
-func (c *cron) fireAllMissed(ctx context.Context, since time.Time) bool {
-	cur := since
+// waitUntil waits for target plus a small tolerance so that the scheduler
+// never fires a job before its minute has actually started. It returns false
+// when the context is cancelled.
+func (c *cron) waitUntil(ctx context.Context, target time.Time) bool {
 	for {
-		next := c.getNearestFireTime(cur)
-		if next.IsZero() || next.After(c.clock.Now()) {
-			return true
-		}
-		c.fire(ctx, next)
-		if ctx.Err() != nil {
-			return false
-		}
-		cur = next
-	}
-}
-
-// fireMissedJobs starts every job that missed at least one run, but only once
-// per job. Jobs that fired at since have already been handled by fire.
-func (c *cron) fireMissedJobs(ctx context.Context, since time.Time) bool {
-	now := c.clock.Now()
-
-	for _, j := range c.snapshotJobs() {
-		if ctx.Err() != nil {
-			return false
-		}
-		if j.IsFire(since) {
-			continue
-		}
-
-		next := j.Next(since)
-		if next.IsZero() || next.After(now) {
-			continue
-		}
-
-		if err := j.RunContext(ctx); err != nil {
-			c.log.Errorf("Ошибка запуска задания %s: %v", j.Name(), err)
-		}
-	}
-
-	return true
-}
-
-func (c *cron) wait(ctx context.Context, until time.Time) bool {
-	var (
-		ch <-chan time.Time
-		t  timer
-	)
-	if !until.IsZero() {
-		d := until.Sub(c.clock.Now())
+		d := target.Add(minuteTolerance).Sub(c.clock.Now())
 		if d <= 0 {
-			return true
+			return ctx.Err() == nil
 		}
-		t = c.clock.NewTimer(d)
-		ch = t.C()
-		defer t.Stop()
-	}
 
-	select {
-	case <-ctx.Done():
-		return false
-	case <-c.wake:
-		return true
-	case <-ch:
-		return true
+		t := c.clock.NewTimer(d)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return false
+		case <-t.C():
+			t.Stop()
+		}
 	}
+}
+
+// truncateToMinute removes seconds and sub-second precision from t.
+func truncateToMinute(t time.Time) time.Time {
+	return time.Date(t.Year(), t.Month(), t.Day(), t.Hour(), t.Minute(), 0, 0, t.Location())
 }
 
 // Stop stops the scheduler and waits until its loop exits. The scheduler
@@ -326,20 +249,6 @@ func (c *cron) Wait() {
 	for _, j := range c.snapshotJobs() {
 		j.Wait()
 	}
-}
-
-func (c *cron) getNearestFireTime(from time.Time) time.Time {
-	var nearest time.Time
-	for _, j := range c.snapshotJobs() {
-		t := j.Next(from)
-		if t.IsZero() {
-			continue
-		}
-		if nearest.IsZero() || t.Before(nearest) {
-			nearest = t
-		}
-	}
-	return nearest
 }
 
 func (c *cron) fire(ctx context.Context, fireTime time.Time) {
